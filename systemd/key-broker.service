@@ -1,0 +1,32 @@
+[Unit]
+Description=key-broker: forwards API requests and adds the key
+Requires=key-broker.socket
+After=key-broker.socket
+
+[Service]
+# Keys are added by drop-ins in key-broker.service.d/ (LoadCredentialEncrypted=, one per alias),
+# written by key-broker-add. Only this service can decrypt them.
+ExecStart=/usr/bin/python3 -I /usr/local/lib/key-broker/broker.py
+DynamicUser=yes
+StateDirectory=key-broker
+Restart=on-failure
+
+# Needed so the audit log can name the calling program (/proc/<pid>/exe of other users' processes).
+# To run without it, remove these two lines; the log then shows cmdline only.
+CapabilityBoundingSet=CAP_SYS_PTRACE
+AmbientCapabilities=CAP_SYS_PTRACE
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077

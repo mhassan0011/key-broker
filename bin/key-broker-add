@@ -1,0 +1,131 @@
+#!/usr/bin/python3
+"""key-broker-add: store an API key for the broker and describe where it may be used. Needs root.
+
+    sudo key-broker-add openrouter --host openrouter.ai --path-prefix /api/ \\
+         --max-requests-per-day 500 --credit-field usage.cost --credit-max-per-day 2.5
+    (the key is read from stdin: typed at a hidden prompt, or piped in; never from argv)
+
+    sudo key-broker-add --list
+    sudo key-broker-add --remove openrouter
+"""
+import argparse
+import getpass
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def die(msg):
+    sys.exit("key-broker-add: " + msg)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Store an API key for the broker.", epilog=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("alias", nargs="?")
+    ap.add_argument("--host", action="append", help="allowed upstream host[:port] (repeatable; first is the default)")
+    ap.add_argument("--path-prefix", action="append", help="allowed path prefix (repeatable; default /)")
+    ap.add_argument("--header", default="Authorization", help="header that carries the key")
+    ap.add_argument("--format", default="Bearer {key}", help="header value; {key} is replaced (default 'Bearer {key}')")
+    ap.add_argument("--max-requests-per-day", type=int, default=1000, help="0 = unlimited (default 1000)")
+    ap.add_argument("--credit-field", action="append", default=[],
+                    help="dotted JSON path in replies that reports spend, e.g. usage.cost")
+    ap.add_argument("--credit-max-per-day", type=float, help="stop when reported spend reaches this per UTC day")
+    ap.add_argument("--caller", action="append", default=[], help="only this exe or script path may use the alias (repeatable)")
+    ap.add_argument("--with-key", default="auto", help="systemd-creds key: auto (host+tpm2, else host), host, host+tpm2, null")
+    ap.add_argument("--prefix", default="", help="work under this directory, no systemd actions (packaging and tests)")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--remove", metavar="ALIAS")
+    a = ap.parse_args()
+
+    p = a.prefix
+    conf_dir, cred_dir = p + "/etc/key-broker/aliases", p + "/etc/key-broker/creds"
+    dropin_dir = p + "/etc/systemd/system/key-broker.service.d"
+    live = not p
+    if live and os.geteuid() != 0:
+        die("must run as root (use sudo)")
+
+    if a.list:
+        for f in sorted(glob.glob(conf_dir + "/*.json")):
+            c = json.load(open(f))
+            print("%-16s hosts=%s caps: %s req/day, credit %s" % (
+                c["alias"], ",".join(c["hosts"]), c.get("max_requests_per_day") or "unlimited",
+                (c.get("credit") or {}).get("max_per_day", "unlimited")))
+        return
+
+    def systemctl(*args):
+        if live:
+            subprocess.run(["systemctl", *args], check=True)
+
+    if a.remove:
+        name = a.remove
+        if not ALIAS_RE.match(name):
+            die("bad alias name")
+        for f in (conf_dir + "/%s.json" % name, cred_dir + "/%s.cred" % name, dropin_dir + "/cred-%s.conf" % name):
+            if os.path.exists(f):
+                os.unlink(f)
+                print("removed", f)
+        systemctl("daemon-reload")
+        systemctl("try-restart", "key-broker.service")
+        return
+
+    if not a.alias or not ALIAS_RE.match(a.alias):
+        die("alias must be 1-32 chars of a-z 0-9 _ - and start with a letter or digit")
+    if not a.host:
+        die("at least one --host is required")
+    if "{key}" not in a.format:
+        die("--format must contain {key}")
+
+    # the key comes from stdin only
+    key = getpass.getpass("Key for '%s' (hidden): " % a.alias) if sys.stdin.isatty() else sys.stdin.read()
+    key = key.strip("\r\n")
+    if not key or re.search(r"[^\x21-\x7e ]", key):
+        die("key is empty or has characters other than printable ASCII")
+
+    cfg = {"alias": a.alias, "hosts": a.host, "path_prefixes": a.path_prefix or ["/"],
+           "header": a.header, "format": a.format,
+           "max_requests_per_day": a.max_requests_per_day or None}
+    if a.credit_field or a.credit_max_per_day:
+        cfg["credit"] = {"fields": a.credit_field, "max_per_day": a.credit_max_per_day}
+    if a.caller:
+        cfg["allowed_callers"] = [os.path.realpath(c) for c in a.caller]
+    if all(h.split(":")[0] in ("127.0.0.1", "localhost") for h in a.host):
+        cfg["scheme"] = "http"                       # loopback upstream: for tests only
+
+    os.makedirs(conf_dir, mode=0o755, exist_ok=True)
+    os.makedirs(cred_dir, mode=0o700, exist_ok=True)
+    os.makedirs(dropin_dir, mode=0o755, exist_ok=True)
+    out = cred_dir + "/%s.cred" % a.alias
+    tries = ["host+tpm2", "host"] if a.with_key == "auto" else [a.with_key]
+    used = None
+    for mode in tries:
+        r = subprocess.run(["systemd-creds", "encrypt", "--with-key=" + mode, "--name=" + a.alias, "-", out],
+                           input=key.encode(), capture_output=True)
+        if r.returncode == 0:
+            used = mode
+            break
+        if len(tries) > 1 and mode == "host+tpm2":
+            print("note: TPM2 not usable here, falling back to host key only")
+    if not used:
+        die("systemd-creds failed: " + r.stderr.decode(errors="replace").strip())
+    os.chmod(out, 0o600)
+    del key
+    with open(conf_dir + "/%s.json" % a.alias, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    with open(dropin_dir + "/cred-%s.conf" % a.alias, "w") as f:
+        f.write("[Service]\nLoadCredentialEncrypted=%s:/etc/key-broker/creds/%s.cred\n" % (a.alias, a.alias))
+    systemctl("daemon-reload")
+    systemctl("try-restart", "key-broker.service")
+    print("stored '%s' (encrypted with %s) -> %s" % (a.alias, used, out))
+    print("rules   -> %s" % (conf_dir + "/%s.json" % a.alias))
+    print("test it: kb-curl %s %s" % (a.alias, (a.path_prefix or ["/"])[0]))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,16 @@
+#!/usr/bin/python3
+"""kb-curl ALIAS PATH [curl options...]   run curl through the key broker.
+
+    kb-curl openrouter /api/v1/models
+    kb-curl openrouter /api/v1/chat/completions -H 'Content-Type: application/json' -d @request.json
+
+Sets the socket and URL; every other argument goes to curl unchanged.
+"""
+import os
+import sys
+
+if len(sys.argv) < 3 or sys.argv[1] in ("-h", "--help"):
+    sys.exit(__doc__.strip())
+sock = os.environ.get("KEY_BROKER_SOCKET", "/run/key-broker/broker.sock")
+alias, path = sys.argv[1], sys.argv[2].lstrip("/")
+os.execvp("curl", ["curl", "--unix-socket", sock, "-sS", "http://key-broker/%s/%s" % (alias, path)] + sys.argv[3:])
