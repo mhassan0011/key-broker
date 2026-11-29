@@ -5,6 +5,11 @@
          --max-requests-per-day 500 --credit-field usage.cost --credit-max-per-day 2.5
     (the key is read from stdin: typed at a hidden prompt, or piped in; never from argv)
 
+    # base-URL mode: also open a loopback listener 127.0.0.1:18790 for this alias only. A random bearer token is
+    # made; one copy goes to the broker, one to your own file (default ~/.config/key-broker/<alias>.token, mode 0600).
+    sudo key-broker-add openrouter-opencode --host openrouter.ai --path-prefix /api/ \\
+         --credit-field usage.cost --credit-max-per-day 1 --listen-port 18790
+
     sudo key-broker-add --list
     sudo key-broker-add --remove openrouter
 """
@@ -13,7 +18,9 @@ import getpass
 import glob
 import json
 import os
+import pwd
 import re
+import secrets
 import subprocess
 import sys
 
@@ -22,6 +29,14 @@ ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 def die(msg):
     sys.exit("key-broker-add: " + msg)
+
+
+def write_private(path, text):
+    """Write a file that only its owner can read, even if it already existed with looser rights."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text + "\n")
 
 
 def main():
@@ -37,6 +52,8 @@ def main():
                     help="dotted JSON path in replies that reports spend, e.g. usage.cost")
     ap.add_argument("--credit-max-per-day", type=float, help="stop when reported spend reaches this per UTC day")
     ap.add_argument("--caller", action="append", default=[], help="only this exe or script path may use the alias (repeatable)")
+    ap.add_argument("--listen-port", type=int, help="base-URL mode: loopback TCP port for this alias (1024-65535)")
+    ap.add_argument("--token-out", help="where your copy of the listener token goes (default ~/.config/key-broker/<alias>.token)")
     ap.add_argument("--with-key", default="auto", help="systemd-creds key: auto (host+tpm2, else host), host, host+tpm2, null")
     ap.add_argument("--prefix", default="", help="work under this directory, no systemd actions (packaging and tests)")
     ap.add_argument("--list", action="store_true")
@@ -66,7 +83,7 @@ def main():
         name = a.remove
         if not ALIAS_RE.match(name):
             die("bad alias name")
-        for f in (conf_dir + "/%s.json" % name, cred_dir + "/%s.cred" % name, dropin_dir + "/cred-%s.conf" % name):
+        for f in (conf_dir + "/%s.json" % name, cred_dir + "/%s.cred" % name, cred_dir + "/%s.token" % name, dropin_dir + "/cred-%s.conf" % name):
             if os.path.exists(f):
                 os.unlink(f)
                 print("removed", f)
@@ -81,6 +98,16 @@ def main():
     if "{key}" not in a.format:
         die("--format must contain {key}")
 
+    if a.listen_port is not None and not 1024 <= a.listen_port <= 65535:
+        die("--listen-port must be 1024-65535")
+    owner = None
+    if a.listen_port is not None:
+        if live and not a.token_out and not os.environ.get("SUDO_USER"):
+            die("run with sudo from your own account, or pass --token-out")
+        if live and os.environ.get("SUDO_USER"):
+            owner = pwd.getpwnam(os.environ["SUDO_USER"])
+        token_out = a.token_out or os.path.join(owner.pw_dir, ".config/key-broker", a.alias + ".token")
+
     # the key comes from stdin only
     key = getpass.getpass("Key for '%s' (hidden): " % a.alias) if sys.stdin.isatty() else sys.stdin.read()
     key = key.strip("\r\n")
@@ -94,6 +121,8 @@ def main():
         cfg["credit"] = {"fields": a.credit_field, "max_per_day": a.credit_max_per_day}
     if a.caller:
         cfg["allowed_callers"] = [os.path.realpath(c) for c in a.caller]
+    if a.listen_port is not None:
+        cfg["listen_port"] = a.listen_port
     if all(h.split(":")[0] in ("127.0.0.1", "localhost") for h in a.host):
         cfg["scheme"] = "http"                       # loopback upstream: for tests only
 
@@ -115,15 +144,36 @@ def main():
         die("systemd-creds failed: " + r.stderr.decode(errors="replace").strip())
     os.chmod(out, 0o600)
     del key
+    dropin = "[Service]\nLoadCredentialEncrypted=%s:/etc/key-broker/creds/%s.cred\n" % (a.alias, a.alias)
+    token_cred = cred_dir + "/%s.token" % a.alias
+    if a.listen_port is not None:
+        token = secrets.token_urlsafe(32)
+        write_private(token_cred, token)
+        d = os.path.dirname(token_out)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        write_private(token_out, token)
+        if owner:                                    # your copy belongs to you, the root copy to root
+            for path in (d, token_out):
+                os.chown(path, owner.pw_uid, owner.pw_gid)
+        del token
+        dropin += "LoadCredential=%s.token:/etc/key-broker/creds/%s.token\n" % (a.alias, a.alias)
+    elif os.path.exists(token_cred):
+        os.unlink(token_cred)
     with open(conf_dir + "/%s.json" % a.alias, "w") as f:
         json.dump(cfg, f, indent=2)
         f.write("\n")
     with open(dropin_dir + "/cred-%s.conf" % a.alias, "w") as f:
-        f.write("[Service]\nLoadCredentialEncrypted=%s:/etc/key-broker/creds/%s.cred\n" % (a.alias, a.alias))
+        f.write(dropin)
     systemctl("daemon-reload")
-    systemctl("try-restart", "key-broker.service")
+    if a.listen_port is not None:                    # the listener needs the service running, not just socket-activated
+        systemctl("enable", "key-broker.service")
+        systemctl("restart", "key-broker.service")
+    else:
+        systemctl("try-restart", "key-broker.service")
     print("stored '%s' (encrypted with %s) -> %s" % (a.alias, used, out))
     print("rules   -> %s" % (conf_dir + "/%s.json" % a.alias))
+    if a.listen_port is not None:
+        print("base URL -> http://127.0.0.1:%d/   (client sends the token in %s as its API key)" % (a.listen_port, token_out))
     print("test it: kb-curl %s %s" % (a.alias, (a.path_prefix or ["/"])[0]))
 
 

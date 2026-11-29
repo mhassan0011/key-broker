@@ -11,6 +11,7 @@ Standard library only; runs as a systemd service under a dynamic user.
 """
 import argparse
 import glob
+import hmac
 import http.client
 import http.server
 import ipaddress
@@ -35,6 +36,9 @@ HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriz
 MAX_BODY = 32 * 1024 * 1024        # largest request body accepted
 MAX_CAPTURE = 4 * 1024 * 1024      # largest response kept in memory to read the cost from
 REDACTED = b"[REDACTED]"
+LISTEN_HOST = "127.0.0.1"                      # base-URL listeners bind here and nowhere else
+MIN_LISTEN_PORT = 1024
+_AUDIT_LOCK = threading.Lock()
 
 
 def is_loopback(hostport):
@@ -69,6 +73,7 @@ class Alias:
         self.max_credit = credit.get("max_per_day")
         self.callers = cfg.get("allowed_callers") or []
         self.key = key                                           # bytes, only used for scrubbing
+        self.listen_port, self.token = None, None                # base-URL mode, set by load_aliases
 
     @staticmethod
     def validate(cfg):
@@ -90,6 +95,23 @@ class Alias:
                 raise ValueError("path prefixes must start with /")
 
 
+def _listener_token(cfg, cred_dir):
+    """Checks a base-URL listener can be started safely; returns its token or raises ValueError."""
+    port = cfg["listen_port"]
+    if isinstance(port, bool) or not isinstance(port, int) or not MIN_LISTEN_PORT <= port <= 65535:
+        raise ValueError("listen_port must be an integer from %d to 65535" % MIN_LISTEN_PORT)
+    if cfg.get("allowed_callers"):
+        raise ValueError("allowed_callers cannot be checked over TCP; remove it or the listener")
+    try:
+        with open(os.path.join(cred_dir, cfg["alias"] + ".token"), "rb") as f:
+            token = f.read().rstrip(b"\r\n")
+    except OSError:
+        raise ValueError("token file missing")
+    if len(token) < 32 or re.search(rb"[^\x21-\x7e]", token):
+        raise ValueError("token must be 32+ printable ASCII characters without spaces")
+    return token
+
+
 def load_aliases(conf_dir, cred_dir):
     aliases = {}
     for path in sorted(glob.glob(os.path.join(conf_dir, "*.json"))):
@@ -101,7 +123,14 @@ def load_aliases(conf_dir, cred_dir):
                 key = f.read().rstrip(b"\r\n")
             if not key or re.search(rb"[\x00-\x1f\x7f-\xff]", key):
                 raise ValueError("credential empty or not printable ASCII")
-            aliases[cfg["alias"]] = Alias(cfg, key)
+            alias = Alias(cfg, key)
+            if "listen_port" in cfg:
+                try:
+                    alias.token = _listener_token(cfg, cred_dir)
+                    alias.listen_port = cfg["listen_port"]
+                except ValueError as e:                  # alias still serves the unix socket, just no listener
+                    print("key-broker: no listener for %s: %s" % (cfg["alias"], e), file=sys.stderr, flush=True)
+            aliases[cfg["alias"]] = alias
         except Exception as e:                       # skip the alias, say why, keep serving others
             print("key-broker: skipping %s: %s" % (os.path.basename(path), type(e).__name__ + ": " + str(e)),
                   file=sys.stderr, flush=True)
@@ -274,9 +303,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                    "method": self.command, "host": None, "path": None, "status": None,
                    "outcome": "ok", "bytes": 0}
         try:
-            self.peer = peer_info(self.request)
-            self.ev.update(pid=self.peer["pid"], uid=self.peer["uid"], exe=self.peer["exe"],
-                           cmdline=self.peer["cmdline"])
+            if srv.fixed_alias:                      # base-URL mode: TCP has no SO_PEERCRED, so no caller identity
+                self.peer = None
+                self.ev.update(via="tcp", client_port=self.client_address[1])
+            else:
+                self.peer = peer_info(self.request)
+                self.ev.update(pid=self.peer["pid"], uid=self.peer["uid"], exe=self.peer["exe"],
+                               cmdline=self.peer["cmdline"])
             self._serve()
         except Refuse as r:
             self.ev["outcome"] = "denied:" + r.code
@@ -295,12 +328,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.path.startswith("/"):
             raise Refuse(400, "bad_target", "request target must be a path")
         raw_path, _, query = self.path.partition("?")
-        parts = raw_path.split("/", 2)               # ['', alias, rest]
-        alias = srv.aliases.get(parts[1]) if len(parts) > 1 else None
-        if alias is None:
-            raise Refuse(404, "unknown_alias", "no such alias")
+        if srv.fixed_alias:
+            alias, rest = srv.fixed_alias, raw_path  # base URL maps straight onto the upstream path
+            self._check_listener_caller(srv)
+        else:
+            parts = raw_path.split("/", 2)           # ['', alias, rest]
+            alias = srv.aliases.get(parts[1]) if len(parts) > 1 else None
+            if alias is None:
+                raise Refuse(404, "unknown_alias", "no such alias")
+            rest = "/" + (parts[2] if len(parts) > 2 else "")
         self.ev["alias"] = alias.name
-        rest = "/" + (parts[2] if len(parts) > 2 else "")
 
         # path: reject anything that could climb out of an allowed prefix
         decoded = urllib.parse.unquote(urllib.parse.unquote(rest))
@@ -311,12 +348,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise Refuse(403, "path_not_allowed", "path is outside this alias's allowed prefixes")
 
         # host: default is the alias's first host; a caller may pick another one only from the list
-        host = (self.headers.get("X-Key-Broker-Host") or alias.hosts[0]).lower()
+        chosen = None if srv.fixed_alias else self.headers.get("X-Key-Broker-Host")   # not honoured on TCP
+        host = (chosen or alias.hosts[0]).lower()
         self.ev["host"] = host
         if host not in alias.hosts:
             raise Refuse(403, "host_not_allowed", "host is not allowed for this alias")
 
-        if not caller_allowed(alias, self.peer):
+        if self.peer is not None and not caller_allowed(alias, self.peer):
             raise Refuse(403, "caller_not_allowed", "caller is not on this alias's list")
         if self.headers.get("Transfer-Encoding"):
             raise Refuse(411, "length_required", "send a Content-Length, chunked bodies are not supported")
@@ -358,6 +396,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _check_listener_caller(self, srv):
+        """Base-URL mode: the Host header must name this listener (stops DNS rebinding), and the bearer token
+        must match (stops other local users and web pages that can reach loopback)."""
+        if (self.headers.get("Host") or "").lower() not in ("127.0.0.1:%d" % srv.port, "localhost:%d" % srv.port):
+            raise Refuse(403, "bad_host_header", "Host header must be this listener's loopback address")
+        auth = self.headers.get("Authorization") or ""
+        scheme, _, sent = auth.partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(sent.strip().encode("latin-1", "replace"),
+                                                                  srv.fixed_alias.token):
+            raise Refuse(401, "bad_token", "missing or wrong listener token")
+
     def _relay(self, alias, resp):
         enc = (resp.getheader("Content-Encoding") or "identity").lower()
         if enc != "identity":
@@ -395,9 +444,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.ev["cost"] = c
 
 
+def write_audit(afile, ev):
+    """One JSON line per request. Contains no keys, tokens or bodies, and no query string."""
+    line = json.dumps({k: v for k, v in ev.items() if v is not None}, separators=(",", ":"))
+    with _AUDIT_LOCK:
+        if afile:
+            with open(afile, "a") as f:
+                f.write(line + "\n")
+        else:
+            print(line, flush=True)                  # stdout goes to the journal under systemd
+
+
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     request_queue_size = 64
+    fixed_alias = None                               # the unix socket serves every alias, named in the path
 
     def __init__(self, sock_or_path, aliases, usage, audit_file):
         if isinstance(sock_or_path, str):
@@ -410,17 +471,25 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             self.socket.close()
             self.socket = sock_or_path
         self.aliases, self.usage = aliases, usage
-        self._alock, self._afile = threading.Lock(), audit_file
+        self._afile = audit_file
 
     def audit(self, ev):
-        """One JSON line per request. Contains no keys and no bodies, and no query string."""
-        line = json.dumps({k: v for k, v in ev.items() if v is not None}, separators=(",", ":"))
-        with self._alock:
-            if self._afile:
-                with open(self._afile, "a") as f:
-                    f.write(line + "\n")
-            else:
-                print(line, flush=True)              # stdout goes to the journal under systemd
+        write_audit(self._afile, ev)
+
+
+class TcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """Base-URL mode: loopback TCP, bound to ONE alias. No caller identity is available here."""
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(self, port, alias, usage, audit_file):
+        super().__init__((LISTEN_HOST, port), Handler)
+        self.port, self.fixed_alias, self.usage, self.aliases = port, alias, usage, {}
+        self._afile = audit_file
+
+    def audit(self, ev):
+        write_audit(self._afile, ev)
 
 
 def main():
@@ -436,6 +505,17 @@ def main():
     aliases = load_aliases(a.config_dir, a.cred_dir)
     print("key-broker: loaded aliases: %s" % (", ".join(sorted(aliases)) or "none"), file=sys.stderr, flush=True)
     usage = Usage(os.path.join(a.state_dir, "usage.json"))
+    for al in aliases.values():                      # base-URL listeners, one per alias that asks for one
+        if al.listen_port:
+            try:
+                srv = TcpServer(al.listen_port, al, usage, a.audit_file)
+            except OSError as e:
+                print("key-broker: cannot listen for %s on %s:%s: %s" % (al.name, LISTEN_HOST, al.listen_port, e.strerror),
+                      file=sys.stderr, flush=True)
+                continue
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            print("key-broker: base URL for %s at http://%s:%d/" % (al.name, LISTEN_HOST, al.listen_port),
+                  file=sys.stderr, flush=True)
     if a.socket:
         target = a.socket
     elif os.environ.get("LISTEN_PID") == str(os.getpid()) and os.environ.get("LISTEN_FDS") == "1":

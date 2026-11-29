@@ -30,3 +30,7 @@ LockPersonality=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 UMask=0077
+
+[Install]
+# Only enabled by key-broker-add when an alias asks for a base-URL listener (it must be running to listen).
+WantedBy=multi-user.target

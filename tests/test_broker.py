@@ -56,7 +56,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
 
 class Rig:
     """A broker process with its own temp config, credentials, state and socket."""
-    def __init__(self, upstream_port, **alias_overrides):
+    def __init__(self, upstream_port, token=None, **alias_overrides):
         self.dir = tempfile.mkdtemp(prefix="kbtest-")
         for d in ("conf", "creds", "state"):
             os.mkdir(os.path.join(self.dir, d))
@@ -68,6 +68,9 @@ class Rig:
             json.dump(cfg, f)
         with open(os.path.join(self.dir, "creds", "fake"), "w") as f:
             f.write(FAKE_KEY + "\n")
+        if token is not None:                       # base-URL listener token, loaded like systemd LoadCredential
+            with open(os.path.join(self.dir, "creds", "fake.token"), "w") as f:
+                f.write(token + "\n")
         self.sock = os.path.join(self.dir, "b.sock")
         self.audit = os.path.join(self.dir, "audit.jsonl")
         self.proc = subprocess.Popen(

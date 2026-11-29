@@ -54,6 +54,8 @@ requests to named hosts within limits.
   arguments). It stops accidents and casual use, and keeps a log honest. It does **not** stop a hostile same-user
   program, and it cannot tell scripts apart when they all run under the same interpreter, because a program can start
   `python3 /allowed/script.py` itself, or run python with the allowed script's name in `argv`. Treat it as a speed bump.
+- Base-URL mode (see above) has no caller identity at all; it relies on the token, the loopback bind, the caps and a
+  credit limit on the provider's key.
 - The pid lookup can race with a process that exits right after connecting. The audit line may then lack `exe`.
 - The `cmdline` in the audit log is recorded (cut at 200 characters). A command line containing a secret as an
   argument would be written to the log. The broker never logs request bodies, query strings, headers or keys.
@@ -117,6 +119,33 @@ Any HTTP client works: `curl --unix-socket /run/key-broker/broker.sock http://ke
 
 Audit log (JSON lines, no keys or bodies): `journalctl -u key-broker -o cat`.
 Fields: `ts, alias, pid, uid, exe, cmdline, method, host, path, status, bytes, cost, outcome`.
+
+### Base-URL mode (optional, off by default)
+
+For programs that cannot use a unix socket but let you set an API base URL (opencode, SDKs). An alias that has
+`"listen_port": 18790` also gets a plain-HTTP listener on `127.0.0.1:18790` and nowhere else. One listener serves
+exactly one alias, so there is no alias segment: the client's base URL `http://127.0.0.1:18790/api/v1` is forwarded to
+`https://openrouter.ai/api/v1/...`. The same host and path allowlist, daily request and credit caps, audit log and
+`[REDACTED]` scrubbing (streamed replies included) apply, and the caps are shared with the unix socket.
+
+```
+sudo key-broker-add openrouter-opencode --host openrouter.ai --path-prefix /api/ \
+     --credit-field usage.cost --credit-max-per-day 1 --listen-port 18790
+```
+
+This makes a random token. The broker holds one copy; yours is written to `~/.config/key-broker/<alias>.token` (mode
+0600, or `--token-out`). The client sends it as its API key (`Authorization: Bearer <token>`); the broker checks it,
+discards it and injects the real key. It must also see `Host: 127.0.0.1:<port>` or `localhost:<port>`.
+
+What protects this path, since TCP gives no caller identity (`SO_PEERCRED` does not exist for it):
+the dedicated alias, a credit limit set on the provider's own key, the loopback-only bind, the token (stops other
+local users, and web pages in your browser that can reach loopback, as a page cannot set `Authorization` without a
+rejected preflight) and the Host check (stops DNS rebinding). Not covered: any program running as you can read the
+token file and use the alias, within its caps, exactly as it could use the unix socket. The audit lines say
+`"via":"tcp"` and carry the client port but no pid or exe. An alias with `allowed_callers` gets no listener (the list
+cannot be enforced), a missing or short token file means no listener, and a port that is taken or below 1024 is
+skipped with a message; the unix socket keeps working in each case. Requests need a `Content-Length`; chunked request
+bodies are refused. The service must be running to listen: `key-broker-add` enables it for you.
 
 ### Alias rules
 
