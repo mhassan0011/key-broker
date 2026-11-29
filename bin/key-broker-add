@@ -62,6 +62,7 @@ def main():
     ap.add_argument("alias", nargs="?")
     ap.add_argument("--host", action="append", help="allowed upstream host[:port] (repeatable; first is the default)")
     ap.add_argument("--path-prefix", action="append", help="allowed path prefix (repeatable; default /)")
+    ap.add_argument("--method", action="append", help="allowed HTTP method (repeatable; default any), e.g. GET")
     ap.add_argument("--header", default="Authorization", help="header that carries the key")
     ap.add_argument("--format", default="Bearer {key}", help="header value; {key} is replaced (default 'Bearer {key}')")
     ap.add_argument("--max-requests-per-day", type=int, default=1000, help="0 = unlimited (default 1000)")
@@ -135,6 +136,10 @@ def main():
     cfg = {"alias": a.alias, "hosts": a.host, "path_prefixes": a.path_prefix or ["/"],
            "header": a.header, "format": a.format,
            "max_requests_per_day": a.max_requests_per_day or None}
+    if a.method:
+        if not all(re.match(r"^[A-Za-z]{3,10}$", m) for m in a.method):
+            die("bad --method")
+        cfg["methods"] = [m.upper() for m in a.method]
     if a.credit_field or a.credit_max_per_day:
         cfg["credit"] = {"fields": a.credit_field, "max_per_day": a.credit_max_per_day}
     if a.caller:

@@ -64,6 +64,7 @@ class Alias:
         self.name = cfg["alias"]
         self.hosts = [h.lower() for h in cfg["hosts"]]
         self.prefixes = cfg.get("path_prefixes") or ["/"]
+        self.methods = [m.upper() for m in cfg.get("methods") or []]    # empty = any method
         self.header = cfg.get("header", "Authorization")
         self.header_value = cfg.get("format", "Bearer {key}").replace("{key}", key.decode("latin-1"))
         self.scheme = cfg.get("scheme", "https")
@@ -90,6 +91,9 @@ class Alias:
             raise ValueError("bad header name")
         if "{key}" not in cfg.get("format", "Bearer {key}"):
             raise ValueError("format must contain {key}")
+        for m in cfg.get("methods") or []:
+            if not isinstance(m, str) or not re.match(r"^[A-Za-z]{3,10}$", m):
+                raise ValueError("bad method name")
         for p in cfg.get("path_prefixes") or ["/"]:
             if not p.startswith("/"):
                 raise ValueError("path prefixes must start with /")
@@ -355,6 +359,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if host not in alias.hosts:
             raise Refuse(403, "host_not_allowed", "host is not allowed for this alias")
 
+        if alias.methods and self.command.upper() not in alias.methods:
+            raise Refuse(405, "method_not_allowed", "method is not allowed for this alias")
         if self.peer is not None and not caller_allowed(alias, self.peer):
             raise Refuse(403, "caller_not_allowed", "caller is not on this alias's list")
         if self.headers.get("Transfer-Encoding"):

@@ -161,6 +161,7 @@ on the provider's own key is the real cap.
   "alias": "openrouter",
   "hosts": ["openrouter.ai"],
   "path_prefixes": ["/api/"],
+  "methods": ["GET"],
   "header": "Authorization",
   "format": "Bearer {key}",
   "max_requests_per_day": 500,
@@ -168,6 +169,10 @@ on the provider's own key is the real cap.
   "allowed_callers": []
 }
 ```
+
+`methods` is optional (omitted or empty = any method); a refused method is not counted against the caps. The key header
+is configurable: for an API that wants `X-Subscription-Token: <key>` use `"header": "X-Subscription-Token", "format": "{key}"`
+(`key-broker-add --header X-Subscription-Token --format '{key}' --method GET`).
 
 Request counts are checked before forwarding. Credit is read from the reply (a dotted JSON path, in a JSON body or the
 events of a stream) and added after, so a single request can overshoot the cap by its own cost. Counters reset at 00:00 UTC
