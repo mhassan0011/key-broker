@@ -242,8 +242,8 @@ class ListenerTests(unittest.TestCase):
 
 class AddScriptTests(unittest.TestCase):
     def test_listen_port_writes_config_token_and_user_copy(self):
-        if not shutil.which("systemd-creds"):
-            self.skipTest("systemd-creds missing")
+        if not shutil.which("systemd-creds") or not os.environ.get("KB_TEST_SYSTEMD_CREDS"):
+            self.skipTest("uses systemd-creds (may raise a polkit prompt); set KB_TEST_SYSTEMD_CREDS=1 to run")
         d = tempfile.mkdtemp(prefix="kbadd-")
         try:
             script = os.path.join(ROOT, "bin", "key-broker-add")

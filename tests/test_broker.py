@@ -308,8 +308,8 @@ class BrokerTests(unittest.TestCase):
 
 class AdminTests(unittest.TestCase):
     def test_key_broker_add_stores_encrypted_and_reads_stdin(self):
-        if not shutil.which("systemd-creds"):
-            self.skipTest("systemd-creds missing")
+        if not shutil.which("systemd-creds") or not os.environ.get("KB_TEST_SYSTEMD_CREDS"):
+            self.skipTest("uses systemd-creds (may raise a polkit prompt); set KB_TEST_SYSTEMD_CREDS=1 to run")
         d = tempfile.mkdtemp(prefix="kbadd-")
         try:
             script = os.path.join(ROOT, "bin", "key-broker-add")
