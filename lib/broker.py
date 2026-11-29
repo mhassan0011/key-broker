@@ -277,6 +277,7 @@ def caller_allowed(alias, peer):
 # ---------------------------------------------------------------- the proxy
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"                    # one request per connection, body ends at close
+    timeout = 60                                     # a client that goes silent for 60 s is dropped (slowloris)
 
     def log_message(self, *a):                       # silence stdlib access log (we write our own)
         pass
@@ -375,6 +376,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for k, v in self.headers.items():
             kl = k.lower()
             if (kl in HOP_HEADERS or kl in ("host", "content-length", "accept-encoding", alias.header.lower())
+                    or (srv.fixed_alias and kl == "authorization")      # the listener token never goes upstream
                     or kl.startswith("x-key-broker-")):
                 continue
             out[k] = v
@@ -482,14 +484,28 @@ class TcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 64
+    MAX_CONNECTIONS = 64                             # more than this at once are closed unanswered
 
     def __init__(self, port, alias, usage, audit_file):
         super().__init__((LISTEN_HOST, port), Handler)
+        self._slots = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
         self.port, self.fixed_alias, self.usage, self.aliases = port, alias, usage, {}
         self._afile = audit_file
 
     def audit(self, ev):
         write_audit(self._afile, ev)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 def main():

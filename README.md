@@ -145,7 +145,12 @@ token file and use the alias, within its caps, exactly as it could use the unix 
 `"via":"tcp"` and carry the client port but no pid or exe. An alias with `allowed_callers` gets no listener (the list
 cannot be enforced), a missing or short token file means no listener, and a port that is taken or below 1024 is
 skipped with a message; the unix socket keeps working in each case. Requests need a `Content-Length`; chunked request
-bodies are refused. The service must be running to listen: `key-broker-add` enables it for you.
+bodies are refused. The service must be running to listen: `key-broker-add` enables it for you. Idle clients are dropped after 60 s and
+at most 64 connections are served at once. The token protects the TCP path only: the unix socket (yours alone, mode
+0600) still serves the alias without it. Give a listener alias narrow `--path-prefix` values (for OpenRouter:
+`/api/v1/chat/completions` and `/api/v1/models`) so the key's account and credit endpoints are unreachable. Credit
+counting reads the spend the reply reports; replies without it (and streams over 4 MB) are not counted, so the limit set
+on the provider's own key is the real cap.
 
 ### Alias rules
 

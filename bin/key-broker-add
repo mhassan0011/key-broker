@@ -32,11 +32,28 @@ def die(msg):
 
 
 def write_private(path, text):
-    """Write a file that only its owner can read, even if it already existed with looser rights."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    """Write a file only its owner can read, even if it existed with looser rights. Never follows a symlink."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(text + "\n")
+
+
+def write_as_user(owner, path, text):
+    """Write the user's copy of a token with the user's own rights (root only drops to them for this step), so a
+    symlink the user planted in their home can reach nothing the user could not already write."""
+    if owner is None:                                # tests with --prefix run unprivileged already
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        write_private(path, text)
+        return
+    os.setegid(owner.pw_gid)
+    os.seteuid(owner.pw_uid)
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        write_private(path, text)
+    finally:
+        os.seteuid(0)
+        os.setegid(0)
 
 
 def main():
@@ -106,7 +123,8 @@ def main():
             die("run with sudo from your own account, or pass --token-out")
         if live and os.environ.get("SUDO_USER"):
             owner = pwd.getpwnam(os.environ["SUDO_USER"])
-        token_out = a.token_out or os.path.join(owner.pw_dir, ".config/key-broker", a.alias + ".token")
+        token_out = a.token_out or (os.path.join(owner.pw_dir, ".config/key-broker", a.alias + ".token") if owner
+                                    else p + "/home/%s.token" % a.alias)
 
     # the key comes from stdin only
     key = getpass.getpass("Key for '%s' (hidden): " % a.alias) if sys.stdin.isatty() else sys.stdin.read()
@@ -149,12 +167,7 @@ def main():
     if a.listen_port is not None:
         token = secrets.token_urlsafe(32)
         write_private(token_cred, token)
-        d = os.path.dirname(token_out)
-        os.makedirs(d, mode=0o700, exist_ok=True)
-        write_private(token_out, token)
-        if owner:                                    # your copy belongs to you, the root copy to root
-            for path in (d, token_out):
-                os.chown(path, owner.pw_uid, owner.pw_gid)
+        write_as_user(owner, token_out, token)       # your copy is written as you, the root copy as root
         del token
         dropin += "LoadCredential=%s.token:/etc/key-broker/creds/%s.token\n" % (a.alias, a.alias)
     elif os.path.exists(token_cred):

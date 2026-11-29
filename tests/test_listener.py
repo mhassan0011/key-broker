@@ -227,6 +227,28 @@ class ListenerTests(unittest.TestCase):
         s.close()
         self.assertEqual(Upstream.seen, [])
 
+    def test_token_never_forwarded_even_with_custom_auth_header(self):
+        r = self.rig(header="x-api-key", format="{key}")
+        self.call(r)
+        h = {k.lower(): v for k, v in Upstream.seen[0]["headers"].items()}
+        self.assertEqual(h["x-api-key"], FAKE_KEY)
+        self.assertNotIn("authorization", h)
+        self.assertNotIn(TOKEN, json.dumps(h))
+
+    def test_other_auth_schemes_refused_and_refusals_cost_no_cap(self):
+        r = self.rig(max_requests_per_day=1)
+        for hdr in ("Basic " + TOKEN, TOKEN, "Bearer"):
+            resp, _ = self.call(r, token=None, headers={"Authorization": hdr})
+            self.assertEqual(resp.status, 401, hdr)
+        resp, _ = self.call(r)                              # the one allowed request is still there
+        self.assertEqual(resp.status, 200)
+
+    def test_connection_cap_and_idle_timeout(self):
+        sys.path.insert(0, os.path.join(ROOT, "lib"))
+        import broker
+        self.assertGreaterEqual(broker.Handler.timeout, 1)
+        self.assertLessEqual(broker.TcpServer.MAX_CONNECTIONS, 256)
+
     def test_audit_marks_tcp_and_has_no_secrets(self):
         r = self.rig()
         self.call(r, path="/v1/chat?secret=in-query", body=b'{"p":"TOP-SECRET-BODY"}')
@@ -238,6 +260,38 @@ class ListenerTests(unittest.TestCase):
         raw = open(r.audit).read()
         for leak in ("TOP-SECRET-BODY", "in-query", FAKE_KEY, TOKEN, "wrong"):
             self.assertNotIn(leak, raw)
+
+
+class TokenWriteTests(unittest.TestCase):
+    def load(self):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        path = os.path.join(ROOT, "bin", "key-broker-add")
+        spec = importlib.util.spec_from_loader("kba", SourceFileLoader("kba", path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_write_private_refuses_symlink_and_fixes_mode(self):
+        kba = self.load()
+        d = tempfile.mkdtemp(prefix="kbw-")
+        try:
+            victim = os.path.join(d, "victim")
+            open(victim, "w").write("keep")
+            link = os.path.join(d, "tok")
+            os.symlink(victim, link)
+            with self.assertRaises(OSError):
+                kba.write_private(link, "secret")
+            self.assertEqual(open(victim).read(), "keep")
+            plain = os.path.join(d, "plain")
+            open(plain, "w").close()
+            os.chmod(plain, 0o644)
+            kba.write_private(plain, "secret")
+            self.assertEqual(os.stat(plain).st_mode & 0o777, 0o600)
+            kba.write_as_user(None, os.path.join(d, "new/dir/t"), "x")
+            self.assertEqual(open(os.path.join(d, "new/dir/t")).read(), "x\n")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 class AddScriptTests(unittest.TestCase):
@@ -265,6 +319,9 @@ class AddScriptTests(unittest.TestCase):
                           open(d + "/etc/systemd/system/key-broker.service.d/cred-oc.conf").read())
             self.assertNotIn(tok, r.stdout + r.stderr)
             self.assertNotIn(FAKE_KEY, r.stdout + r.stderr + open(d + "/etc/key-broker/aliases/oc.json").read())
+            nohome = subprocess.run([sys.executable, script, "oc3", "--prefix", d, "--with-key=null", "--host", "x.com",
+                                     "--listen-port", "18791"], input="k\n", capture_output=True, text=True)
+            self.assertEqual(nohome.returncode, 0, nohome.stderr)            # no --token-out under --prefix: defaults inside it
             for bad in ("80", "70000"):
                 b = subprocess.run([sys.executable, script, "oc2", "--prefix", d, "--with-key=null", "--host", "x.com",
                                     "--listen-port", bad, "--token-out", out + "2"],
